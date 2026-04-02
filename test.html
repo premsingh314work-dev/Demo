@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>MeshNet Sandbox Node</title>
+    <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+    <style>
+        body { font-family: monospace; background: #1e1e1e; color: #00ff00; padding: 20px; }
+        button { padding: 10px; background: #333; color: white; border: 1px solid #555; cursor: pointer; margin-right: 10px; }
+        button:hover { background: #555; }
+        #logs { margin-top: 20px; border-top: 1px dashed #555; padding-top: 20px; white-space: pre-wrap; }
+        .error { color: #ff5555; }
+        .success { color: #55ff55; }
+        .msg { color: #55aaff; }
+    </style>
+</head>
+<body>
+
+    <h2>MeshNet Sandbox Client</h2>
+    <p>My Fake UID: <strong id="my-uid"></strong></p>
+
+    <button onclick="joinMesh()">1. Connect to Server</button>
+    <button onclick="broadcastPing()">2. Broadcast Ping</button>
+
+    <div id="logs"></div>
+
+    <script>
+        const log = (msg, type = '') => {
+            const el = document.getElementById('logs');
+            el.innerHTML += `<span class="${type}">[${new Date().toLocaleTimeString()}] ${msg}</span>\n`;
+            console.log(msg);
+        };
+
+        // Fake Firebase Data
+        const myUid = 'user_' + Math.floor(Math.random() * 10000);
+        document.getElementById('my-uid').innerText = myUid;
+        const myUser = { uid: myUid, role: 'Tester' };
+
+        let socket;
+        const peerConnections = {};
+        const dataChannels = {};
+        
+        // FIX 1: Add a queue for early ICE candidates
+        const iceCandidateQueues = {}; 
+        
+        // FIX 2: Add Google STUN server (Browsers often need this even for localhost)
+        const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }; 
+
+        // FIX 3: Helper function to process queued candidates
+        async function flushIceQueue(pc, targetId) {
+            if (iceCandidateQueues[targetId]) {
+                for (const candidate of iceCandidateQueues[targetId]) {
+                    try { await pc.addIceCandidate(new RTCIceCandidate(candidate)); } 
+                    catch (e) { console.error('Error adding queued candidate', e); }
+                }
+                iceCandidateQueues[targetId] = [];
+            }
+        }
+
+        function joinMesh() {
+            log('Connecting to ws://localhost:3000...');
+            socket = io('ws://localhost:3000');
+
+            socket.on('connect', () => {
+                log('✅ Connected to Signaling Server!', 'success');
+                socket.emit('join-mesh', myUser);
+            });
+
+            socket.on('current-nodes', (nodes) => {
+                log(`Found ${Object.keys(nodes).length - 1} other nodes. Initiating calls...`);
+                Object.keys(nodes).forEach(socketId => {
+                    if (socketId !== socket.id) initiateCall(socketId);
+                });
+            });
+
+            socket.on('node-joined', (node) => log(`👋 Node joined: ${node.uid}`));
+            socket.on('node-disconnected', (id) => log(`❌ Node left: ${id}`, 'error'));
+
+            // Handlers
+            socket.on('webrtc-offer', async (data) => {
+                log('Received Offer. Sending Answer...');
+                const pc = createPeerConnection(data.callerId);
+                await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+                
+                // FIX 4: Flush queue after setting remote description
+                await flushIceQueue(pc, data.callerId);
+
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                socket.emit('webrtc-answer', { targetSocketId: data.callerId, sdp: answer });
+            });
+
+            socket.on('webrtc-answer', async (data) => {
+                log('Received Answer. Establishing connection...', 'success');
+                const pc = peerConnections[data.answererId];
+                await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+                
+                // FIX 5: Flush queue after setting remote description
+                await flushIceQueue(pc, data.answererId);
+            });
+
+            socket.on('ice-candidate', async (data) => {
+                const pc = peerConnections[data.senderId];
+                if (pc) {
+                    // FIX 6: Queue candidates if the connection isn't ready yet
+                    if (pc.remoteDescription && pc.remoteDescription.type) {
+                        await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+                    } else {
+                        if (!iceCandidateQueues[data.senderId]) iceCandidateQueues[data.senderId] = [];
+                        iceCandidateQueues[data.senderId].push(data.candidate);
+                    }
+                }
+            });
+        }
+
+        function createPeerConnection(targetSocketId) {
+            const pc = new RTCPeerConnection(rtcConfig);
+            peerConnections[targetSocketId] = pc;
+
+            pc.onicecandidate = (e) => {
+                if (e.candidate) socket.emit('ice-candidate', { targetSocketId, candidate: e.candidate });
+            };
+
+            pc.ondatachannel = (e) => setupDataChannel(e.channel, targetSocketId);
+            return pc;
+        }
+
+        async function initiateCall(targetSocketId) {
+            const pc = createPeerConnection(targetSocketId);
+            const channel = pc.createDataChannel('mesh-chat');
+            setupDataChannel(channel, targetSocketId);
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            socket.emit('webrtc-offer', { targetSocketId, sdp: offer });
+        }
+
+        function setupDataChannel(channel, targetSocketId) {
+            dataChannels[targetSocketId] = channel;
+            channel.onopen = () => log(`🟢 Data Channel OPEN with ${targetSocketId}`, 'success');
+            channel.onclose = () => log(`🔴 Data Channel CLOSED with ${targetSocketId}`, 'error');
+            
+            channel.onmessage = (e) => {
+                const msg = JSON.parse(e.data);
+                // Basic loop prevention
+                if (msg.visitedNodes.includes(myUid)) return;
+                msg.visitedNodes.push(myUid);
+                
+                log(`📩 RECEIVED: ${msg.content}`, 'msg');
+            };
+        }
+
+        function broadcastPing() {
+            const msg = {
+                id: Math.random().toString(),
+                content: "Hello from " + myUid,
+                visitedNodes: [myUid]
+            };
+            log(`📤 SENDING: ${msg.content}`, 'msg');
+            
+            Object.values(dataChannels).forEach(channel => {
+                if (channel.readyState === 'open') channel.send(JSON.stringify(msg));
+            });
+        }
+    </script>
+</body>
+</html>
